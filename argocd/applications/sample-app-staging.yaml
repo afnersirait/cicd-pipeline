@@ -1,0 +1,49 @@
+apiVersion: argoproj.io/v1alpha1
+kind: Application
+metadata:
+  name: sample-app-staging
+  namespace: argocd
+  finalizers:
+    - resources-finalizer.argocd.argoproj.io
+  labels:
+    app: sample-app
+    environment: staging
+spec:
+  project: default
+  
+  source:
+    repoURL: https://github.com/yourusername/cicd-pipeline.git
+    targetRevision: staging
+    path: kubernetes/overlays/staging
+    
+    kustomize:
+      namePrefix: staging-
+      commonLabels:
+        environment: staging
+        managed-by: argocd
+      images:
+        - docker.io/yourorg/sample-app:staging-latest
+  
+  destination:
+    server: https://kubernetes.default.svc
+    namespace: staging
+  
+  syncPolicy:
+    automated:
+      prune: true
+      selfHeal: true
+      allowEmpty: false
+    
+    syncOptions:
+      - CreateNamespace=true
+      - PrunePropagationPolicy=foreground
+      - PruneLast=true
+    
+    retry:
+      limit: 3
+      backoff:
+        duration: 5s
+        factor: 2
+        maxDuration: 2m
+  
+  revisionHistoryLimit: 5

@@ -1,0 +1,265 @@
+controller:
+  componentName: "jenkins-controller"
+  image: "jenkins/jenkins"
+  tag: "2.426.1-lts"
+  imagePullPolicy: "Always"
+  
+  adminUser: "admin"
+  adminPassword: "change-me-in-production"
+  
+  resources:
+    requests:
+      cpu: "500m"
+      memory: "1Gi"
+    limits:
+      cpu: "2000m"
+      memory: "4Gi"
+  
+  javaOpts: "-Xms1024m -Xmx2048m"
+  
+  serviceType: LoadBalancer
+  servicePort: 8080
+  targetPort: 8080
+  
+  healthProbes: true
+  healthProbesLivenessTimeout: 5
+  healthProbesReadinessTimeout: 5
+  healthProbeLivenessPeriodSeconds: 10
+  healthProbeReadinessPeriodSeconds: 10
+  healthProbeLivenessFailureThreshold: 5
+  healthProbeReadinessFailureThreshold: 3
+  
+  installPlugins:
+    - kubernetes:4029.v5712230ccb_f8
+    - workflow-aggregator:596.v8c21c963d92d
+    - git:5.2.0
+    - configuration-as-code:1670.v564dc8b_982d0
+    - docker-workflow:563.vd5d2e5c4007f
+    - pipeline-stage-view:2.33
+    - blueocean:1.27.9
+    - prometheus:2.3.1
+    - slack:664.vc9a_90f8b_c24a_
+    - sonar:2.16.1
+    - kubernetes-credentials-provider:1.262.v2670ef7ea_0c5
+    - credentials-binding:642.v737c34dea_6c2
+    - github-branch-source:1763.v1d0a_4c7b_c8f7
+    - pipeline-github-lib:38.v445716ea_edda_
+    - job-dsl:1.87
+    - matrix-auth:3.2.1
+    - role-strategy:689.v731678c3e0eb_
+    - timestamper:1.26
+    - ws-cleanup:0.45
+    - ansicolor:1.0.2
+    - build-timeout:1.31
+    - email-ext:2.102
+    - mailer:463.vedf8358e006b_
+    - ssh-agent:333.v878b_53c89511
+    - pipeline-utility-steps:2.16.0
+    - http_request:1.18
+    - htmlpublisher:1.32
+    - junit:1265.v65b_14fa_f12f0
+    - jacoco:3.3.4
+    - performance:3.21
+    - artifactory:3.18.6
+    
+  additionalPlugins: []
+  
+  initScripts:
+    - |
+      import jenkins.model.*
+      import hudson.security.*
+      
+      def instance = Jenkins.getInstance()
+      
+      def hudsonRealm = new HudsonPrivateSecurityRealm(false)
+      instance.setSecurityRealm(hudsonRealm)
+      
+      def strategy = new FullControlOnceLoggedInAuthorizationStrategy()
+      strategy.setAllowAnonymousRead(false)
+      instance.setAuthorizationStrategy(strategy)
+      
+      instance.save()
+  
+  JCasC:
+    defaultConfig: true
+    configScripts:
+      welcome-message: |
+        jenkins:
+          systemMessage: "Enterprise CI/CD Pipeline - Jenkins Controller"
+      
+      security: |
+        jenkins:
+          securityRealm:
+            local:
+              allowsSignup: false
+          authorizationStrategy:
+            loggedInUsersCanDoAnything:
+              allowAnonymousRead: false
+      
+      credentials: |
+        credentials:
+          system:
+            domainCredentials:
+              - credentials:
+                - usernamePassword:
+                    scope: GLOBAL
+                    id: docker-registry
+                    username: ${DOCKER_USERNAME}
+                    password: ${DOCKER_PASSWORD}
+                    description: "Docker Registry Credentials"
+                - string:
+                    scope: GLOBAL
+                    id: sonar-token
+                    secret: ${SONAR_TOKEN}
+                    description: "SonarQube Token"
+                - string:
+                    scope: GLOBAL
+                    id: slack-webhook
+                    secret: ${SLACK_WEBHOOK}
+                    description: "Slack Webhook URL"
+                - file:
+                    scope: GLOBAL
+                    id: kubeconfig
+                    fileName: kubeconfig
+                    secretBytes: ${KUBECONFIG_BASE64}
+                    description: "Kubernetes Config"
+      
+      jobs: |
+        jobs:
+          - script: >
+              pipelineJob('sample-app-ci') {
+                definition {
+                  cpsScm {
+                    scm {
+                      git {
+                        remote {
+                          url('https://github.com/yourusername/cicd-pipeline.git')
+                          credentials('github-token')
+                        }
+                        branches('*/main')
+                      }
+                    }
+                    scriptPath('jenkins/Jenkinsfile')
+                  }
+                }
+                triggers {
+                  githubPush()
+                }
+              }
+          - script: >
+              pipelineJob('sample-app-deploy') {
+                definition {
+                  cpsScm {
+                    scm {
+                      git {
+                        remote {
+                          url('https://github.com/yourusername/cicd-pipeline.git')
+                          credentials('github-token')
+                        }
+                        branches('*/main')
+                      }
+                    }
+                    scriptPath('jenkins/Jenkinsfile.deploy')
+                  }
+                }
+                parameters {
+                  choiceParam('ENVIRONMENT', ['dev', 'staging', 'production'], 'Target environment')
+                  stringParam('IMAGE_TAG', 'latest', 'Docker image tag')
+                }
+              }
+
+agent:
+  enabled: true
+  defaultsProviderTemplate: ""
+  
+  podName: "jenkins-agent"
+  customJenkinsLabels: []
+  
+  image: "jenkins/inbound-agent"
+  tag: "latest"
+  
+  resources:
+    requests:
+      cpu: "250m"
+      memory: "512Mi"
+    limits:
+      cpu: "1000m"
+      memory: "2Gi"
+  
+  volumes: []
+  
+  workingDir: "/home/jenkins/agent"
+  
+  podRetention: "Never"
+  
+  yamlTemplate: |-
+    apiVersion: v1
+    kind: Pod
+    metadata:
+      labels:
+        jenkins: agent
+    spec:
+      containers:
+      - name: jnlp
+        image: jenkins/inbound-agent:latest
+        resources:
+          requests:
+            cpu: 250m
+            memory: 512Mi
+          limits:
+            cpu: 1000m
+            memory: 2Gi
+
+persistence:
+  enabled: true
+  existingClaim: ""
+  storageClass: ""
+  annotations: {}
+  accessMode: "ReadWriteOnce"
+  size: "20Gi"
+  
+  volumes:
+  - name: jenkins-home
+    persistentVolumeClaim:
+      claimName: jenkins-pvc
+
+serviceAccount:
+  create: true
+  name: jenkins
+  annotations: {}
+
+rbac:
+  create: true
+  readSecrets: true
+
+backup:
+  enabled: true
+  schedule: "0 2 * * *"
+  annotations: {}
+  
+  image:
+    repository: "maorfr/kube-tasks"
+    tag: "0.2.0"
+  
+  destination: "s3://jenkins-backups"
+
+monitoring:
+  enabled: true
+  serviceMonitor:
+    enabled: true
+    interval: 30s
+    path: /prometheus
+  
+  grafanaDashboard:
+    enabled: true
+
+networkPolicy:
+  enabled: true
+  apiVersion: networking.k8s.io/v1
+  
+  internalAgents:
+    allowed: true
+    podLabels:
+      jenkins: agent
+  
+  externalAgents: {}

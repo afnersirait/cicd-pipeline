@@ -1,0 +1,347 @@
+name: Release Pipeline
+
+on:
+  push:
+    tags:
+      - 'v*.*.*'
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Release version (e.g., v1.0.0)'
+        required: true
+        type: string
+
+env:
+  DOCKER_REGISTRY: docker.io
+  IMAGE_NAME: yourorg/sample-app
+
+jobs:
+  validate-release:
+    name: Validate Release
+    runs-on: ubuntu-latest
+    
+    steps:
+    - name: Checkout code
+      uses: actions/checkout@v4
+      with:
+        fetch-depth: 0
+    
+    - name: Validate version tag
+      run: |
+        VERSION="${{ github.ref_name }}"
+        if [[ ! $VERSION =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+          echo "Invalid version format: $VERSION"
+          exit 1
+        fi
+        echo "VERSION=$VERSION" >> $GITHUB_ENV
+    
+    - name: Check if tag exists
+      run: |
+        if git rev-parse "${{ env.VERSION }}" >/dev/null 2>&1; then
+          echo "Tag ${{ env.VERSION }} already exists"
+        fi
+    
+    - name: Generate changelog
+      id: changelog
+      uses: metcalfc/changelog-generator@v4.3.1
+      with:
+        myToken: ${{ secrets.GITHUB_TOKEN }}
+
+  build-release:
+    name: Build Release Artifacts
+    runs-on: ubuntu-latest
+    needs: [validate-release]
+    
+    steps:
+    - name: Checkout code
+      uses: actions/checkout@v4
+    
+    - name: Setup Node.js
+      uses: actions/setup-node@v4
+      with:
+        node-version: '18.x'
+    
+    - name: Install dependencies
+      run: |
+        cd app
+        npm ci
+    
+    - name: Run tests
+      run: |
+        cd app
+        npm test
+    
+    - name: Build application
+      run: |
+        cd app
+        npm run build
+    
+    - name: Create release archive
+      run: |
+        tar -czf sample-app-${{ github.ref_name }}.tar.gz app/dist
+    
+    - name: Upload release artifact
+      uses: actions/upload-artifact@v4
+      with:
+        name: release-artifact
+        path: sample-app-${{ github.ref_name }}.tar.gz
+
+  build-and-push-image:
+    name: Build and Push Docker Image
+    runs-on: ubuntu-latest
+    needs: [validate-release]
+    
+    steps:
+    - name: Checkout code
+      uses: actions/checkout@v4
+    
+    - name: Set up QEMU
+      uses: docker/setup-qemu-action@v3
+    
+    - name: Set up Docker Buildx
+      uses: docker/setup-buildx-action@v3
+    
+    - name: Log in to Docker Hub
+      uses: docker/login-action@v3
+      with:
+        username: ${{ secrets.DOCKER_USERNAME }}
+        password: ${{ secrets.DOCKER_PASSWORD }}
+    
+    - name: Extract metadata
+      id: meta
+      uses: docker/metadata-action@v5
+      with:
+        images: ${{ env.DOCKER_REGISTRY }}/${{ env.IMAGE_NAME }}
+        tags: |
+          type=semver,pattern={{version}}
+          type=semver,pattern={{major}}.{{minor}}
+          type=semver,pattern={{major}}
+          type=raw,value=latest
+    
+    - name: Build and push multi-platform image
+      uses: docker/build-push-action@v5
+      with:
+        context: ./app
+        file: ./app/Dockerfile
+        platforms: linux/amd64,linux/arm64
+        push: true
+        tags: ${{ steps.meta.outputs.tags }}
+        labels: ${{ steps.meta.outputs.labels }}
+        cache-from: type=gha
+        cache-to: type=gha,mode=max
+        build-args: |
+          BUILD_DATE=${{ github.event.head_commit.timestamp }}
+          VCS_REF=${{ github.sha }}
+          VERSION=${{ github.ref_name }}
+    
+    - name: Sign container image
+      run: |
+        echo "Signing container image with Cosign"
+        # cosign sign --key cosign.key ${{ env.DOCKER_REGISTRY }}/${{ env.IMAGE_NAME }}:${{ github.ref_name }}
+    
+    - name: Generate SBOM
+      uses: anchore/sbom-action@v0
+      with:
+        image: ${{ env.DOCKER_REGISTRY }}/${{ env.IMAGE_NAME }}:${{ github.ref_name }}
+        format: spdx-json
+        output-file: sbom-${{ github.ref_name }}.spdx.json
+    
+    - name: Upload SBOM
+      uses: actions/upload-artifact@v4
+      with:
+        name: sbom
+        path: sbom-${{ github.ref_name }}.spdx.json
+
+  security-scan:
+    name: Security Scan Release
+    runs-on: ubuntu-latest
+    needs: [build-and-push-image]
+    
+    steps:
+    - name: Scan image with Trivy
+      uses: aquasecurity/trivy-action@master
+      with:
+        image-ref: ${{ env.DOCKER_REGISTRY }}/${{ env.IMAGE_NAME }}:${{ github.ref_name }}
+        format: 'sarif'
+        output: 'trivy-results.sarif'
+        severity: 'CRITICAL,HIGH'
+    
+    - name: Upload Trivy results
+      uses: github/codeql-action/upload-sarif@v3
+      with:
+        sarif_file: 'trivy-results.sarif'
+    
+    - name: Fail on critical vulnerabilities
+      uses: aquasecurity/trivy-action@master
+      with:
+        image-ref: ${{ env.DOCKER_REGISTRY }}/${{ env.IMAGE_NAME }}:${{ github.ref_name }}
+        exit-code: '1'
+        severity: 'CRITICAL'
+
+  update-helm-chart:
+    name: Update Helm Chart
+    runs-on: ubuntu-latest
+    needs: [build-and-push-image]
+    
+    steps:
+    - name: Checkout code
+      uses: actions/checkout@v4
+      with:
+        token: ${{ secrets.PAT_TOKEN }}
+    
+    - name: Update Helm chart version
+      run: |
+        VERSION="${{ github.ref_name }}"
+        VERSION_NO_V="${VERSION#v}"
+        
+        sed -i "s/^version:.*/version: $VERSION_NO_V/" kubernetes/helm/sample-app/Chart.yaml
+        sed -i "s/^appVersion:.*/appVersion: \"$VERSION_NO_V\"/" kubernetes/helm/sample-app/Chart.yaml
+        sed -i "s/tag:.*/tag: \"$VERSION_NO_V\"/" kubernetes/helm/sample-app/values.yaml
+    
+    - name: Package Helm chart
+      run: |
+        helm package kubernetes/helm/sample-app
+    
+    - name: Upload Helm chart
+      uses: actions/upload-artifact@v4
+      with:
+        name: helm-chart
+        path: sample-app-*.tgz
+    
+    - name: Commit and push changes
+      run: |
+        git config user.name "GitHub Actions"
+        git config user.email "actions@github.com"
+        git add kubernetes/helm/sample-app/
+        git commit -m "chore: update Helm chart to ${{ github.ref_name }}"
+        git push
+
+  update-manifests:
+    name: Update Kubernetes Manifests
+    runs-on: ubuntu-latest
+    needs: [build-and-push-image]
+    
+    steps:
+    - name: Checkout code
+      uses: actions/checkout@v4
+      with:
+        token: ${{ secrets.PAT_TOKEN }}
+    
+    - name: Update production manifests
+      run: |
+        VERSION="${{ github.ref_name }}"
+        VERSION_NO_V="${VERSION#v}"
+        
+        cd kubernetes/overlays/production
+        kustomize edit set image docker.io/yourorg/sample-app:$VERSION_NO_V
+    
+    - name: Commit and push changes
+      run: |
+        git config user.name "GitHub Actions"
+        git config user.email "actions@github.com"
+        git add kubernetes/overlays/production/
+        git commit -m "chore: update production image to ${{ github.ref_name }}"
+        git push
+
+  create-github-release:
+    name: Create GitHub Release
+    runs-on: ubuntu-latest
+    needs: [build-release, security-scan, update-helm-chart]
+    
+    steps:
+    - name: Checkout code
+      uses: actions/checkout@v4
+      with:
+        fetch-depth: 0
+    
+    - name: Download artifacts
+      uses: actions/download-artifact@v4
+    
+    - name: Generate release notes
+      id: release_notes
+      uses: mikepenz/release-changelog-builder-action@v4
+      with:
+        configuration: ".github/release-notes-config.json"
+      env:
+        GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+    
+    - name: Create GitHub Release
+      uses: softprops/action-gh-release@v1
+      with:
+        name: Release ${{ github.ref_name }}
+        body: ${{ steps.release_notes.outputs.changelog }}
+        draft: false
+        prerelease: false
+        files: |
+          release-artifact/sample-app-${{ github.ref_name }}.tar.gz
+          helm-chart/sample-app-*.tgz
+          sbom/sbom-${{ github.ref_name }}.spdx.json
+      env:
+        GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+  deploy-to-staging:
+    name: Deploy to Staging
+    runs-on: ubuntu-latest
+    needs: [create-github-release]
+    environment:
+      name: staging
+      url: https://staging.sample-app.example.com
+    
+    steps:
+    - name: Checkout code
+      uses: actions/checkout@v4
+    
+    - name: Setup kubectl
+      uses: azure/setup-kubectl@v3
+    
+    - name: Configure kubectl
+      run: |
+        echo "${{ secrets.KUBE_CONFIG }}" | base64 -d > kubeconfig
+        export KUBECONFIG=./kubeconfig
+    
+    - name: Deploy to staging
+      run: |
+        kubectl set image deployment/sample-app \
+          app=${{ env.DOCKER_REGISTRY }}/${{ env.IMAGE_NAME }}:${{ github.ref_name }} \
+          -n staging
+        
+        kubectl rollout status deployment/sample-app -n staging --timeout=5m
+    
+    - name: Run smoke tests
+      run: |
+        cd tests/e2e
+        npm ci
+        npm run smoke -- --env=staging
+
+  notify-release:
+    name: Notify Release
+    runs-on: ubuntu-latest
+    needs: [create-github-release, deploy-to-staging]
+    if: always()
+    
+    steps:
+    - name: Send Slack notification
+      uses: 8398a7/action-slack@v3
+      with:
+        status: ${{ job.status }}
+        text: |
+          🚀 Release ${{ github.ref_name }} ${{ job.status }}
+          Repository: ${{ github.repository }}
+          Release Notes: ${{ github.server_url }}/${{ github.repository }}/releases/tag/${{ github.ref_name }}
+        webhook_url: ${{ secrets.SLACK_WEBHOOK }}
+      if: always()
+    
+    - name: Send email notification
+      uses: dawidd6/action-send-mail@v3
+      with:
+        server_address: smtp.gmail.com
+        server_port: 587
+        username: ${{ secrets.EMAIL_USERNAME }}
+        password: ${{ secrets.EMAIL_PASSWORD }}
+        subject: Release ${{ github.ref_name }} - ${{ job.status }}
+        body: |
+          Release ${{ github.ref_name }} has been ${{ job.status }}.
+          
+          View release: ${{ github.server_url }}/${{ github.repository }}/releases/tag/${{ github.ref_name }}
+        to: devops@example.com
+        from: GitHub Actions

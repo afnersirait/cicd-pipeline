@@ -1,0 +1,400 @@
+pipeline {
+    agent {
+        kubernetes {
+            yaml """
+apiVersion: v1
+kind: Pod
+metadata:
+  labels:
+    jenkins: agent
+spec:
+  serviceAccountName: jenkins
+  containers:
+  - name: docker
+    image: docker:24-dind
+    command:
+    - cat
+    tty: true
+    volumeMounts:
+    - name: docker-sock
+      mountPath: /var/run/docker.sock
+    securityContext:
+      privileged: true
+  - name: kubectl
+    image: bitnami/kubectl:1.28
+    command:
+    - cat
+    tty: true
+  - name: helm
+    image: alpine/helm:3.13
+    command:
+    - cat
+    tty: true
+  - name: trivy
+    image: aquasec/trivy:latest
+    command:
+    - cat
+    tty: true
+  - name: sonar
+    image: sonarsource/sonar-scanner-cli:latest
+    command:
+    - cat
+    tty: true
+  volumes:
+  - name: docker-sock
+    hostPath:
+      path: /var/run/docker.sock
+"""
+        }
+    }
+    
+    environment {
+        DOCKER_REGISTRY = credentials('docker-registry')
+        DOCKER_IMAGE = "yourorg/sample-app"
+        KUBECONFIG = credentials('kubeconfig')
+        SONAR_TOKEN = credentials('sonar-token')
+        SLACK_WEBHOOK = credentials('slack-webhook')
+        GIT_COMMIT_SHORT = sh(script: "git rev-parse --short HEAD", returnStdout: true).trim()
+        BUILD_VERSION = "${env.BUILD_NUMBER}-${GIT_COMMIT_SHORT}"
+        NAMESPACE = "${env.BRANCH_NAME == 'main' ? 'production' : env.BRANCH_NAME == 'staging' ? 'staging' : 'dev'}"
+    }
+    
+    options {
+        buildDiscarder(logRotator(numToKeepStr: '10'))
+        disableConcurrentBuilds()
+        timeout(time: 1, unit: 'HOURS')
+        timestamps()
+    }
+    
+    stages {
+        stage('Checkout') {
+            steps {
+                script {
+                    echo "🔄 Checking out code..."
+                    checkout scm
+                    sh 'git log -1 --pretty=format:"%h - %an: %s"'
+                }
+            }
+        }
+        
+        stage('Code Quality & Security Analysis') {
+            parallel {
+                stage('Lint') {
+                    steps {
+                        container('docker') {
+                            script {
+                                echo "🔍 Running linters..."
+                                sh '''
+                                    cd app
+                                    npm install
+                                    npm run lint || true
+                                '''
+                            }
+                        }
+                    }
+                }
+                
+                stage('SonarQube Analysis') {
+                    steps {
+                        container('sonar') {
+                            script {
+                                echo "📊 Running SonarQube analysis..."
+                                sh """
+                                    sonar-scanner \
+                                      -Dsonar.projectKey=sample-app \
+                                      -Dsonar.sources=./app/src \
+                                      -Dsonar.host.url=http://sonarqube:9000 \
+                                      -Dsonar.login=${SONAR_TOKEN}
+                                """
+                            }
+                        }
+                    }
+                }
+                
+                stage('Dependency Check') {
+                    steps {
+                        container('docker') {
+                            script {
+                                echo "🔒 Checking dependencies for vulnerabilities..."
+                                sh '''
+                                    cd app
+                                    npm audit --audit-level=moderate || true
+                                '''
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        
+        stage('Unit Tests') {
+            steps {
+                container('docker') {
+                    script {
+                        echo "🧪 Running unit tests..."
+                        sh '''
+                            cd app
+                            npm test -- --coverage --ci
+                        '''
+                    }
+                }
+            }
+            post {
+                always {
+                    junit 'app/test-results/**/*.xml'
+                    publishHTML([
+                        allowMissing: false,
+                        alwaysLinkToLastBuild: true,
+                        keepAll: true,
+                        reportDir: 'app/coverage',
+                        reportFiles: 'index.html',
+                        reportName: 'Coverage Report'
+                    ])
+                }
+            }
+        }
+        
+        stage('Build Docker Image') {
+            steps {
+                container('docker') {
+                    script {
+                        echo "🐳 Building Docker image..."
+                        sh """
+                            docker build \
+                              --build-arg BUILD_DATE=\$(date -u +'%Y-%m-%dT%H:%M:%SZ') \
+                              --build-arg VCS_REF=${GIT_COMMIT_SHORT} \
+                              --build-arg VERSION=${BUILD_VERSION} \
+                              -t ${DOCKER_IMAGE}:${BUILD_VERSION} \
+                              -t ${DOCKER_IMAGE}:latest \
+                              -f app/Dockerfile \
+                              ./app
+                        """
+                    }
+                }
+            }
+        }
+        
+        stage('Security Scanning') {
+            parallel {
+                stage('Trivy Scan') {
+                    steps {
+                        container('trivy') {
+                            script {
+                                echo "🛡️ Scanning image with Trivy..."
+                                sh """
+                                    trivy image \
+                                      --severity HIGH,CRITICAL \
+                                      --exit-code 0 \
+                                      --format json \
+                                      --output trivy-report.json \
+                                      ${DOCKER_IMAGE}:${BUILD_VERSION}
+                                """
+                                archiveArtifacts artifacts: 'trivy-report.json', allowEmptyArchive: true
+                            }
+                        }
+                    }
+                }
+                
+                stage('Image Scan') {
+                    steps {
+                        container('docker') {
+                            script {
+                                echo "🔍 Running additional security checks..."
+                                sh """
+                                    docker run --rm \
+                                      -v /var/run/docker.sock:/var/run/docker.sock \
+                                      aquasec/trivy:latest \
+                                      image --severity HIGH,CRITICAL \
+                                      ${DOCKER_IMAGE}:${BUILD_VERSION} || true
+                                """
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        
+        stage('Integration Tests') {
+            when {
+                anyOf {
+                    branch 'main'
+                    branch 'staging'
+                    branch 'develop'
+                }
+            }
+            steps {
+                container('docker') {
+                    script {
+                        echo "🔗 Running integration tests..."
+                        sh '''
+                            cd tests/integration
+                            npm install
+                            npm test
+                        '''
+                    }
+                }
+            }
+        }
+        
+        stage('Push to Registry') {
+            when {
+                anyOf {
+                    branch 'main'
+                    branch 'staging'
+                    branch 'develop'
+                }
+            }
+            steps {
+                container('docker') {
+                    script {
+                        echo "📤 Pushing image to registry..."
+                        docker.withRegistry('https://index.docker.io/v1/', 'docker-registry') {
+                            sh """
+                                docker push ${DOCKER_IMAGE}:${BUILD_VERSION}
+                                docker push ${DOCKER_IMAGE}:latest
+                            """
+                        }
+                    }
+                }
+            }
+        }
+        
+        stage('Update Manifests') {
+            when {
+                anyOf {
+                    branch 'main'
+                    branch 'staging'
+                }
+            }
+            steps {
+                container('kubectl') {
+                    script {
+                        echo "📝 Updating Kubernetes manifests..."
+                        sh """
+                            cd kubernetes/overlays/${NAMESPACE}
+                            kustomize edit set image ${DOCKER_IMAGE}:${BUILD_VERSION}
+                            git config user.email "jenkins@example.com"
+                            git config user.name "Jenkins CI"
+                            git add .
+                            git commit -m "Update image to ${BUILD_VERSION}" || true
+                            git push origin HEAD:${env.BRANCH_NAME} || true
+                        """
+                    }
+                }
+            }
+        }
+        
+        stage('Deploy with Helm') {
+            when {
+                branch 'main'
+            }
+            steps {
+                container('helm') {
+                    script {
+                        echo "🚀 Deploying with Helm..."
+                        sh """
+                            helm upgrade --install sample-app \
+                              ./kubernetes/helm/sample-app \
+                              --namespace ${NAMESPACE} \
+                              --create-namespace \
+                              --set image.tag=${BUILD_VERSION} \
+                              --set image.repository=${DOCKER_IMAGE} \
+                              --wait \
+                              --timeout 5m
+                        """
+                    }
+                }
+            }
+        }
+        
+        stage('Smoke Tests') {
+            when {
+                anyOf {
+                    branch 'main'
+                    branch 'staging'
+                }
+            }
+            steps {
+                container('kubectl') {
+                    script {
+                        echo "💨 Running smoke tests..."
+                        sh """
+                            kubectl wait --for=condition=ready pod \
+                              -l app.kubernetes.io/name=sample-app \
+                              -n ${NAMESPACE} \
+                              --timeout=300s
+                            
+                            kubectl get pods -n ${NAMESPACE}
+                            
+                            # Run smoke tests
+                            cd tests/e2e
+                            npm install
+                            npm run smoke
+                        """
+                    }
+                }
+            }
+        }
+        
+        stage('Performance Tests') {
+            when {
+                branch 'main'
+            }
+            steps {
+                container('docker') {
+                    script {
+                        echo "⚡ Running performance tests..."
+                        sh '''
+                            docker run --rm \
+                              -v $(pwd)/tests/performance:/scripts \
+                              grafana/k6:latest \
+                              run /scripts/load-test.js
+                        '''
+                    }
+                }
+            }
+        }
+    }
+    
+    post {
+        success {
+            script {
+                echo "✅ Pipeline completed successfully!"
+                slackSend(
+                    color: 'good',
+                    message: """
+                        ✅ Build Successful
+                        Job: ${env.JOB_NAME}
+                        Build: ${env.BUILD_NUMBER}
+                        Version: ${BUILD_VERSION}
+                        Branch: ${env.BRANCH_NAME}
+                        Duration: ${currentBuild.durationString}
+                    """,
+                    channel: '#deployments',
+                    tokenCredentialId: 'slack-webhook'
+                )
+            }
+        }
+        failure {
+            script {
+                echo "❌ Pipeline failed!"
+                slackSend(
+                    color: 'danger',
+                    message: """
+                        ❌ Build Failed
+                        Job: ${env.JOB_NAME}
+                        Build: ${env.BUILD_NUMBER}
+                        Branch: ${env.BRANCH_NAME}
+                        Error: ${currentBuild.result}
+                        Check: ${env.BUILD_URL}
+                    """,
+                    channel: '#deployments',
+                    tokenCredentialId: 'slack-webhook'
+                )
+            }
+        }
+        always {
+            cleanWs()
+        }
+    }
+}

@@ -1,0 +1,68 @@
+apiVersion: argoproj.io/v1alpha1
+kind: Application
+metadata:
+  name: sample-app-production
+  namespace: argocd
+  finalizers:
+    - resources-finalizer.argocd.argoproj.io
+  labels:
+    app: sample-app
+    environment: production
+spec:
+  project: default
+  
+  source:
+    repoURL: https://github.com/yourusername/cicd-pipeline.git
+    targetRevision: main
+    path: kubernetes/overlays/production
+    
+    kustomize:
+      namePrefix: prod-
+      commonLabels:
+        environment: production
+        managed-by: argocd
+      images:
+        - docker.io/yourorg/sample-app:v1.0.0
+  
+  destination:
+    server: https://kubernetes.default.svc
+    namespace: production
+  
+  syncPolicy:
+    automated:
+      prune: true
+      selfHeal: true
+      allowEmpty: false
+    
+    syncOptions:
+      - CreateNamespace=true
+      - PrunePropagationPolicy=foreground
+      - PruneLast=true
+      - RespectIgnoreDifferences=true
+      - ApplyOutOfSyncOnly=true
+    
+    retry:
+      limit: 5
+      backoff:
+        duration: 5s
+        factor: 2
+        maxDuration: 3m
+  
+  revisionHistoryLimit: 10
+  
+  ignoreDifferences:
+    - group: apps
+      kind: Deployment
+      jsonPointers:
+        - /spec/replicas
+    - group: autoscaling
+      kind: HorizontalPodAutoscaler
+      jsonPointers:
+        - /spec/minReplicas
+        - /spec/maxReplicas
+  
+  info:
+    - name: 'Documentation'
+      value: 'https://github.com/yourusername/cicd-pipeline/blob/main/README.md'
+    - name: 'Slack Channel'
+      value: '#deployments'

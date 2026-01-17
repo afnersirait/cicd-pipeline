@@ -1,0 +1,256 @@
+name: Deploy to Environment
+
+on:
+  workflow_dispatch:
+    inputs:
+      environment:
+        description: 'Target environment'
+        required: true
+        type: choice
+        options:
+          - dev
+          - staging
+          - production
+      image_tag:
+        description: 'Docker image tag to deploy'
+        required: true
+        type: string
+      deployment_strategy:
+        description: 'Deployment strategy'
+        required: true
+        type: choice
+        options:
+          - rolling
+          - blue-green
+          - canary
+        default: rolling
+
+env:
+  DOCKER_REGISTRY: docker.io
+  IMAGE_NAME: yourorg/sample-app
+
+jobs:
+  pre-deployment-checks:
+    name: Pre-Deployment Checks
+    runs-on: ubuntu-latest
+    
+    steps:
+    - name: Checkout code
+      uses: actions/checkout@v4
+    
+    - name: Validate inputs
+      run: |
+        echo "Environment: ${{ inputs.environment }}"
+        echo "Image Tag: ${{ inputs.image_tag }}"
+        echo "Strategy: ${{ inputs.deployment_strategy }}"
+    
+    - name: Check image exists
+      run: |
+        docker manifest inspect ${{ env.DOCKER_REGISTRY }}/${{ env.IMAGE_NAME }}:${{ inputs.image_tag }}
+    
+    - name: Scan image before deployment
+      uses: aquasecurity/trivy-action@master
+      with:
+        image-ref: ${{ env.DOCKER_REGISTRY }}/${{ env.IMAGE_NAME }}:${{ inputs.image_tag }}
+        exit-code: '0'
+        severity: 'CRITICAL,HIGH'
+
+  backup-current-state:
+    name: Backup Current State
+    runs-on: ubuntu-latest
+    needs: [pre-deployment-checks]
+    
+    steps:
+    - name: Setup kubectl
+      uses: azure/setup-kubectl@v3
+    
+    - name: Configure kubectl
+      run: |
+        echo "${{ secrets.KUBE_CONFIG }}" | base64 -d > kubeconfig
+        export KUBECONFIG=./kubeconfig
+    
+    - name: Backup deployment
+      run: |
+        kubectl get all -n ${{ inputs.environment }} -o yaml > backup-${{ inputs.environment }}-$(date +%Y%m%d-%H%M%S).yaml
+    
+    - name: Upload backup
+      uses: actions/upload-artifact@v4
+      with:
+        name: deployment-backup
+        path: backup-*.yaml
+        retention-days: 30
+
+  deploy:
+    name: Deploy Application
+    runs-on: ubuntu-latest
+    needs: [backup-current-state]
+    environment:
+      name: ${{ inputs.environment }}
+      url: https://${{ inputs.environment }}.sample-app.example.com
+    
+    steps:
+    - name: Checkout code
+      uses: actions/checkout@v4
+    
+    - name: Setup kubectl
+      uses: azure/setup-kubectl@v3
+    
+    - name: Setup Helm
+      uses: azure/setup-helm@v3
+      with:
+        version: '3.13.0'
+    
+    - name: Configure kubectl
+      run: |
+        echo "${{ secrets.KUBE_CONFIG }}" | base64 -d > kubeconfig
+        export KUBECONFIG=./kubeconfig
+    
+    - name: Deploy with Helm
+      run: |
+        helm upgrade --install sample-app \
+          ./kubernetes/helm/sample-app \
+          --namespace ${{ inputs.environment }} \
+          --create-namespace \
+          --set image.tag=${{ inputs.image_tag }} \
+          --set image.repository=${{ env.DOCKER_REGISTRY }}/${{ env.IMAGE_NAME }} \
+          --wait \
+          --timeout 10m
+    
+    - name: Verify deployment
+      run: |
+        kubectl rollout status deployment/sample-app -n ${{ inputs.environment }} --timeout=5m
+        kubectl get pods -n ${{ inputs.environment }}
+
+  health-checks:
+    name: Health Checks
+    runs-on: ubuntu-latest
+    needs: [deploy]
+    
+    steps:
+    - name: Setup kubectl
+      uses: azure/setup-kubectl@v3
+    
+    - name: Configure kubectl
+      run: |
+        echo "${{ secrets.KUBE_CONFIG }}" | base64 -d > kubeconfig
+        export KUBECONFIG=./kubeconfig
+    
+    - name: Wait for pods to be ready
+      run: |
+        kubectl wait --for=condition=ready pod \
+          -l app.kubernetes.io/name=sample-app \
+          -n ${{ inputs.environment }} \
+          --timeout=300s
+    
+    - name: Check pod health
+      run: |
+        READY_PODS=$(kubectl get pods -n ${{ inputs.environment }} \
+          -l app.kubernetes.io/name=sample-app \
+          -o jsonpath='{.items[*].status.conditions[?(@.type=="Ready")].status}' | grep -o "True" | wc -l)
+        
+        echo "Ready pods: $READY_PODS"
+        
+        if [ "$READY_PODS" -lt 1 ]; then
+          echo "Not enough healthy pods!"
+          exit 1
+        fi
+    
+    - name: Test endpoints
+      run: |
+        SERVICE_IP=$(kubectl get svc sample-app -n ${{ inputs.environment }} -o jsonpath='{.status.loadBalancer.ingress[0].ip}')
+        
+        if [ -z "$SERVICE_IP" ]; then
+          SERVICE_IP=$(kubectl get svc sample-app -n ${{ inputs.environment }} -o jsonpath='{.spec.clusterIP}')
+        fi
+        
+        echo "Testing endpoint: $SERVICE_IP"
+        curl -f http://$SERVICE_IP/health/live || exit 1
+        curl -f http://$SERVICE_IP/health/ready || exit 1
+
+  smoke-tests:
+    name: Smoke Tests
+    runs-on: ubuntu-latest
+    needs: [health-checks]
+    
+    steps:
+    - name: Checkout code
+      uses: actions/checkout@v4
+    
+    - name: Setup Node.js
+      uses: actions/setup-node@v4
+      with:
+        node-version: '18.x'
+    
+    - name: Run smoke tests
+      run: |
+        cd tests/e2e
+        npm ci
+        npm run smoke -- --env=${{ inputs.environment }}
+
+  performance-tests:
+    name: Performance Tests
+    runs-on: ubuntu-latest
+    needs: [smoke-tests]
+    if: inputs.environment == 'staging' || inputs.environment == 'production'
+    
+    steps:
+    - name: Checkout code
+      uses: actions/checkout@v4
+    
+    - name: Run k6 performance tests
+      uses: grafana/k6-action@v0.3.1
+      with:
+        filename: tests/performance/load-test.js
+        flags: --out json=results.json
+      env:
+        K6_CLOUD_TOKEN: ${{ secrets.K6_CLOUD_TOKEN }}
+    
+    - name: Upload performance results
+      uses: actions/upload-artifact@v4
+      with:
+        name: performance-results
+        path: results.json
+
+  rollback:
+    name: Rollback on Failure
+    runs-on: ubuntu-latest
+    needs: [deploy, health-checks, smoke-tests]
+    if: failure()
+    
+    steps:
+    - name: Setup kubectl
+      uses: azure/setup-kubectl@v3
+    
+    - name: Configure kubectl
+      run: |
+        echo "${{ secrets.KUBE_CONFIG }}" | base64 -d > kubeconfig
+        export KUBECONFIG=./kubeconfig
+    
+    - name: Rollback deployment
+      run: |
+        kubectl rollout undo deployment/sample-app -n ${{ inputs.environment }}
+        kubectl rollout status deployment/sample-app -n ${{ inputs.environment }} --timeout=5m
+    
+    - name: Verify rollback
+      run: |
+        kubectl get pods -n ${{ inputs.environment }}
+        kubectl describe deployment sample-app -n ${{ inputs.environment }}
+
+  notify:
+    name: Notify Deployment Status
+    runs-on: ubuntu-latest
+    needs: [deploy, health-checks, smoke-tests]
+    if: always()
+    
+    steps:
+    - name: Send Slack notification
+      uses: 8398a7/action-slack@v3
+      with:
+        status: ${{ job.status }}
+        text: |
+          Deployment to ${{ inputs.environment }} ${{ job.status }}
+          Image: ${{ env.IMAGE_NAME }}:${{ inputs.image_tag }}
+          Strategy: ${{ inputs.deployment_strategy }}
+          Triggered by: ${{ github.actor }}
+        webhook_url: ${{ secrets.SLACK_WEBHOOK }}
+      if: always()

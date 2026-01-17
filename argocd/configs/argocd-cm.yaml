@@ -1,0 +1,94 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: argocd-cm
+  namespace: argocd
+  labels:
+    app.kubernetes.io/name: argocd-cm
+    app.kubernetes.io/part-of: argocd
+data:
+  url: https://argocd.example.com
+  
+  application.instanceLabelKey: argocd.argoproj.io/instance
+  
+  admin.enabled: "true"
+  
+  timeout.reconciliation: 180s
+  timeout.hard.reconciliation: 0s
+  
+  statusbadge.enabled: "true"
+  
+  ga.trackingid: ""
+  ga.anonymizeusers: "false"
+  
+  help.chatUrl: "https://slack.example.com"
+  help.chatText: "Chat with us on Slack"
+  
+  kustomize.buildOptions: --enable-helm
+  
+  resource.customizations: |
+    argoproj.io/Application:
+      health.lua: |
+        hs = {}
+        hs.status = "Progressing"
+        hs.message = ""
+        if obj.status ~= nil then
+          if obj.status.health ~= nil then
+            hs.status = obj.status.health.status
+            if obj.status.health.message ~= nil then
+              hs.message = obj.status.health.message
+            end
+          end
+        end
+        return hs
+  
+  resource.exclusions: |
+    - apiGroups:
+      - cilium.io
+      kinds:
+      - CiliumIdentity
+      clusters:
+      - "*"
+  
+  resource.compareoptions: |
+    ignoreAggregatedRoles: true
+  
+  repositories: |
+    - url: https://github.com/yourusername/cicd-pipeline.git
+      name: cicd-pipeline
+      type: git
+    - url: https://charts.helm.sh/stable
+      name: stable
+      type: helm
+  
+  repository.credentials: |
+    - url: https://github.com/yourusername
+      passwordSecret:
+        name: github-secret
+        key: password
+      usernameSecret:
+        name: github-secret
+        key: username
+  
+  dex.config: |
+    connectors:
+      - type: github
+        id: github
+        name: GitHub
+        config:
+          clientID: $dex.github.clientId
+          clientSecret: $dex.github.clientSecret
+          orgs:
+          - name: your-org
+  
+  oidc.config: |
+    name: Okta
+    issuer: https://your-org.okta.com
+    clientID: $oidc.okta.clientId
+    clientSecret: $oidc.okta.clientSecret
+    requestedScopes: ["openid", "profile", "email", "groups"]
+  
+  accounts.alice: apiKey, login
+  accounts.bob: apiKey
+  
+  accounts.alice.enabled: "true"

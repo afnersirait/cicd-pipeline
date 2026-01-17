@@ -1,0 +1,354 @@
+pipeline {
+    agent {
+        kubernetes {
+            yaml """
+apiVersion: v1
+kind: Pod
+metadata:
+  labels:
+    jenkins: deploy-agent
+spec:
+  serviceAccountName: jenkins
+  containers:
+  - name: argocd
+    image: argoproj/argocd:v2.9.0
+    command:
+    - cat
+    tty: true
+  - name: kubectl
+    image: bitnami/kubectl:1.28
+    command:
+    - cat
+    tty: true
+  - name: helm
+    image: alpine/helm:3.13
+    command:
+    - cat
+    tty: true
+"""
+        }
+    }
+    
+    parameters {
+        choice(
+            name: 'ENVIRONMENT',
+            choices: ['dev', 'staging', 'production'],
+            description: 'Target environment for deployment'
+        )
+        string(
+            name: 'IMAGE_TAG',
+            defaultValue: 'latest',
+            description: 'Docker image tag to deploy'
+        )
+        choice(
+            name: 'DEPLOYMENT_STRATEGY',
+            choices: ['rolling', 'blue-green', 'canary'],
+            description: 'Deployment strategy'
+        )
+        booleanParam(
+            name: 'RUN_SMOKE_TESTS',
+            defaultValue: true,
+            description: 'Run smoke tests after deployment'
+        )
+        booleanParam(
+            name: 'AUTO_ROLLBACK',
+            defaultValue: true,
+            description: 'Automatically rollback on failure'
+        )
+    }
+    
+    environment {
+        ARGOCD_SERVER = credentials('argocd-server')
+        ARGOCD_AUTH_TOKEN = credentials('argocd-token')
+        KUBECONFIG = credentials('kubeconfig')
+        DOCKER_IMAGE = "yourorg/sample-app"
+        NAMESPACE = "${params.ENVIRONMENT}"
+        SLACK_WEBHOOK = credentials('slack-webhook')
+    }
+    
+    options {
+        buildDiscarder(logRotator(numToKeepStr: '20'))
+        timeout(time: 30, unit: 'MINUTES')
+        timestamps()
+    }
+    
+    stages {
+        stage('Pre-Deployment Validation') {
+            steps {
+                script {
+                    echo "🔍 Validating deployment parameters..."
+                    echo "Environment: ${params.ENVIRONMENT}"
+                    echo "Image Tag: ${params.IMAGE_TAG}"
+                    echo "Strategy: ${params.DEPLOYMENT_STRATEGY}"
+                    
+                    container('kubectl') {
+                        sh """
+                            kubectl cluster-info
+                            kubectl get nodes
+                            kubectl get ns ${NAMESPACE} || kubectl create ns ${NAMESPACE}
+                        """
+                    }
+                }
+            }
+        }
+        
+        stage('Backup Current State') {
+            steps {
+                container('kubectl') {
+                    script {
+                        echo "💾 Backing up current deployment state..."
+                        sh """
+                            mkdir -p backups
+                            kubectl get all -n ${NAMESPACE} -o yaml > backups/backup-\$(date +%Y%m%d-%H%M%S).yaml
+                        """
+                        archiveArtifacts artifacts: 'backups/*.yaml', allowEmptyArchive: true
+                    }
+                }
+            }
+        }
+        
+        stage('Update ArgoCD Application') {
+            steps {
+                container('argocd') {
+                    script {
+                        echo "🔄 Syncing with ArgoCD..."
+                        sh """
+                            argocd login ${ARGOCD_SERVER} \
+                              --auth-token ${ARGOCD_AUTH_TOKEN} \
+                              --insecure
+                            
+                            argocd app set sample-app-${NAMESPACE} \
+                              --parameter image.tag=${params.IMAGE_TAG}
+                            
+                            argocd app sync sample-app-${NAMESPACE} \
+                              --prune \
+                              --timeout 600
+                            
+                            argocd app wait sample-app-${NAMESPACE} \
+                              --health \
+                              --timeout 600
+                        """
+                    }
+                }
+            }
+        }
+        
+        stage('Deploy with Strategy') {
+            steps {
+                script {
+                    switch(params.DEPLOYMENT_STRATEGY) {
+                        case 'rolling':
+                            deployRolling()
+                            break
+                        case 'blue-green':
+                            deployBlueGreen()
+                            break
+                        case 'canary':
+                            deployCanary()
+                            break
+                        default:
+                            error "Unknown deployment strategy: ${params.DEPLOYMENT_STRATEGY}"
+                    }
+                }
+            }
+        }
+        
+        stage('Health Checks') {
+            steps {
+                container('kubectl') {
+                    script {
+                        echo "🏥 Running health checks..."
+                        sh """
+                            kubectl wait --for=condition=ready pod \
+                              -l app.kubernetes.io/name=sample-app \
+                              -n ${NAMESPACE} \
+                              --timeout=300s
+                            
+                            kubectl get pods -n ${NAMESPACE}
+                            kubectl get svc -n ${NAMESPACE}
+                            kubectl get ingress -n ${NAMESPACE}
+                            
+                            # Check pod status
+                            READY_PODS=\$(kubectl get pods -n ${NAMESPACE} \
+                              -l app.kubernetes.io/name=sample-app \
+                              -o jsonpath='{.items[*].status.conditions[?(@.type=="Ready")].status}' | grep -o "True" | wc -l)
+                            
+                            echo "Ready pods: \$READY_PODS"
+                            
+                            if [ "\$READY_PODS" -lt 1 ]; then
+                                echo "❌ Not enough healthy pods!"
+                                exit 1
+                            fi
+                        """
+                    }
+                }
+            }
+        }
+        
+        stage('Smoke Tests') {
+            when {
+                expression { params.RUN_SMOKE_TESTS }
+            }
+            steps {
+                container('kubectl') {
+                    script {
+                        echo "💨 Running smoke tests..."
+                        sh """
+                            # Get service endpoint
+                            SERVICE_IP=\$(kubectl get svc sample-app -n ${NAMESPACE} -o jsonpath='{.status.loadBalancer.ingress[0].ip}')
+                            
+                            if [ -z "\$SERVICE_IP" ]; then
+                                SERVICE_IP=\$(kubectl get svc sample-app -n ${NAMESPACE} -o jsonpath='{.spec.clusterIP}')
+                            fi
+                            
+                            echo "Testing endpoint: \$SERVICE_IP"
+                            
+                            # Health check
+                            curl -f http://\$SERVICE_IP/health/live || exit 1
+                            curl -f http://\$SERVICE_IP/health/ready || exit 1
+                            
+                            echo "✅ Smoke tests passed!"
+                        """
+                    }
+                }
+            }
+        }
+        
+        stage('Verify Metrics') {
+            steps {
+                container('kubectl') {
+                    script {
+                        echo "📊 Verifying metrics..."
+                        sh """
+                            # Check if metrics are being collected
+                            kubectl top pods -n ${NAMESPACE} || true
+                            
+                            # Verify service monitor
+                            kubectl get servicemonitor -n ${NAMESPACE} || true
+                        """
+                    }
+                }
+            }
+        }
+    }
+    
+    post {
+        success {
+            script {
+                echo "✅ Deployment successful!"
+                slackSend(
+                    color: 'good',
+                    message: """
+                        ✅ Deployment Successful
+                        Environment: ${params.ENVIRONMENT}
+                        Image: ${DOCKER_IMAGE}:${params.IMAGE_TAG}
+                        Strategy: ${params.DEPLOYMENT_STRATEGY}
+                        Duration: ${currentBuild.durationString}
+                    """,
+                    channel: '#deployments',
+                    tokenCredentialId: 'slack-webhook'
+                )
+            }
+        }
+        failure {
+            script {
+                echo "❌ Deployment failed!"
+                
+                if (params.AUTO_ROLLBACK) {
+                    echo "🔄 Initiating automatic rollback..."
+                    container('kubectl') {
+                        sh """
+                            kubectl rollout undo deployment/sample-app -n ${NAMESPACE}
+                            kubectl rollout status deployment/sample-app -n ${NAMESPACE}
+                        """
+                    }
+                }
+                
+                slackSend(
+                    color: 'danger',
+                    message: """
+                        ❌ Deployment Failed
+                        Environment: ${params.ENVIRONMENT}
+                        Image: ${DOCKER_IMAGE}:${params.IMAGE_TAG}
+                        ${params.AUTO_ROLLBACK ? '🔄 Automatic rollback initiated' : ''}
+                        Check: ${env.BUILD_URL}
+                    """,
+                    channel: '#deployments',
+                    tokenCredentialId: 'slack-webhook'
+                )
+            }
+        }
+        always {
+            container('kubectl') {
+                script {
+                    sh """
+                        echo "📋 Deployment Summary:"
+                        kubectl get all -n ${NAMESPACE}
+                        kubectl describe deployment sample-app -n ${NAMESPACE} || true
+                    """
+                }
+            }
+        }
+    }
+}
+
+def deployRolling() {
+    container('helm') {
+        echo "🔄 Executing rolling deployment..."
+        sh """
+            helm upgrade --install sample-app \
+              ./kubernetes/helm/sample-app \
+              --namespace ${NAMESPACE} \
+              --set image.tag=${params.IMAGE_TAG} \
+              --set strategy.type=RollingUpdate \
+              --wait \
+              --timeout 10m
+        """
+    }
+}
+
+def deployBlueGreen() {
+    container('kubectl') {
+        echo "🔵🟢 Executing blue-green deployment..."
+        sh """
+            # Deploy green version
+            kubectl apply -f kubernetes/overlays/${NAMESPACE}/deployment-green.yaml
+            kubectl wait --for=condition=ready pod -l version=green -n ${NAMESPACE} --timeout=300s
+            
+            # Switch traffic
+            kubectl patch service sample-app -n ${NAMESPACE} -p '{"spec":{"selector":{"version":"green"}}}'
+            
+            # Remove blue version after verification
+            sleep 30
+            kubectl delete deployment sample-app-blue -n ${NAMESPACE} || true
+        """
+    }
+}
+
+def deployCanary() {
+    container('kubectl') {
+        echo "🐤 Executing canary deployment..."
+        sh """
+            # Deploy canary with 10% traffic
+            kubectl apply -f kubernetes/overlays/${NAMESPACE}/deployment-canary.yaml
+            kubectl wait --for=condition=ready pod -l version=canary -n ${NAMESPACE} --timeout=300s
+            
+            # Monitor canary for 5 minutes
+            echo "Monitoring canary deployment..."
+            sleep 300
+            
+            # Check error rate (simplified)
+            ERROR_RATE=\$(kubectl logs -l version=canary -n ${NAMESPACE} --tail=100 | grep -c "ERROR" || echo "0")
+            
+            if [ "\$ERROR_RATE" -gt 5 ]; then
+                echo "❌ Canary deployment failed - high error rate"
+                kubectl delete deployment sample-app-canary -n ${NAMESPACE}
+                exit 1
+            fi
+            
+            # Promote canary to stable
+            kubectl patch deployment sample-app -n ${NAMESPACE} --patch-file kubernetes/overlays/${NAMESPACE}/deployment-canary.yaml
+            kubectl delete deployment sample-app-canary -n ${NAMESPACE}
+        """
+    }
+}
